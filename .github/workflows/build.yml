@@ -1,0 +1,421 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write project files
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MacroMate"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.macromate"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.macromate"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Macro Mate" android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".MacroService"
+                      android:exported="true"
+                      android:label="Macro Mate"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/macromate_service_description"
+              android:notificationTimeout="100" />
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings_macromate.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="macromate_service_description">Records your taps and swipes and replays them, and types saved text into the focused field. Nothing leaves your device.</string>
+          </resources>
+          EOF
+          mkdir -p app/src/main/java/com/example/macromate
+          cat > app/src/main/java/com/example/macromate/MacroService.kt <<'EOF'
+          package com.example.macromate
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          /** One recorded action: a tap/swipe (x1,y1 -> x2,y2 over dur ms) or a text entry. */
+          data class Step(
+              val delay: Long, val x1: Float = 0f, val y1: Float = 0f,
+              val x2: Float = 0f, val y2: Float = 0f, val dur: Long = 50, val text: String? = null
+          )
+
+          class MacroService : AccessibilityService() {
+              companion object { var instance: MacroService? = null }
+
+              private lateinit var wm: WindowManager
+              private val handler = Handler(Looper.getMainLooper())
+              private var steps = mutableListOf<Step>()
+              private var panel: View? = null
+              private var capture: View? = null
+              private var captureLp: WindowManager.LayoutParams? = null
+              private var recording = false
+              private var playing = false
+              private var lastEnd = 0L
+
+              override fun onServiceConnected() {
+                  instance = this
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  steps = load()
+                  showPanel()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() { playing = false }
+              override fun onUnbind(intent: android.content.Intent?): Boolean {
+                  stopAll(); hidePanel(); instance = null; return super.onUnbind(intent)
+              }
+
+              // ---------- floating panel ----------
+              fun showPanel() {
+                  if (panel != null) return
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setBackgroundColor(0xEE222222.toInt()); setPadding(8, 8, 8, 8)
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 20; y = 250 }
+
+                  fun btn(t: String, onClick: (() -> Unit)?) = TextView(this).apply {
+                      text = t; setTextColor(Color.WHITE); textSize = 18f; setPadding(22, 12, 22, 12)
+                      if (onClick != null) setOnClickListener { onClick() }
+                  }.also { row.addView(it) }
+
+                  val handle = btn("⠿", null)
+                  var sx = 0; var sy = 0; var tx = 0f; var ty = 0f
+                  handle.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = sx + (e.rawX - tx).toInt(); lp.y = sy + (e.rawY - ty).toInt()
+                              wm.updateViewLayout(row, lp)
+                          }
+                      }
+                      true
+                  }
+                  btn("●") { startRecording() }
+                  btn("■") { stopAll(); toast("Stopped") }
+                  btn("▶") { play() }
+                  btn("Aa") { typeSavedText() }
+                  btn("✕") { stopAll(); hidePanel() }
+
+                  wm.addView(row, lp)
+                  panel = row
+              }
+
+              fun hidePanel() { panel?.let { runCatching { wm.removeView(it) } }; panel = null }
+
+              // ---------- recording ----------
+              private fun startRecording() {
+                  if (recording) return
+                  stopAll()
+                  steps = mutableListOf(); save()
+                  val v = View(this).apply { setBackgroundColor(0x22FF0000) }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  var dx = 0f; var dy = 0f; var dt = 0L
+                  v.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; dt = SystemClock.uptimeMillis() }
+                          MotionEvent.ACTION_UP -> {
+                              val now = SystemClock.uptimeMillis()
+                              val s = Step(
+                                  delay = if (steps.isEmpty()) 300 else (dt - lastEnd).coerceAtLeast(0),
+                                  x1 = dx, y1 = dy, x2 = e.rawX, y2 = e.rawY,
+                                  dur = (now - dt).coerceIn(50, 10000)
+                              )
+                              lastEnd = now
+                              steps.add(s); save()
+                              forwardToApp(s)   // let the app still receive what you just did
+                          }
+                      }
+                      true
+                  }
+                  wm.addView(v, lp)
+                  capture = v; captureLp = lp; recording = true
+                  lastEnd = SystemClock.uptimeMillis()
+                  // re-add panel so it sits above the capture layer
+                  hidePanel(); showPanel()
+                  toast("Recording… tap ■ to finish")
+              }
+
+              private fun forwardToApp(s: Step) {
+                  val v = capture ?: return
+                  val lp = captureLp ?: return
+                  lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  wm.updateViewLayout(v, lp)
+                  fun restore() {
+                      if (capture != null) {
+                          lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                          runCatching { wm.updateViewLayout(v, lp) }
+                      }
+                  }
+                  val ok = dispatchGesture(gesture(s), object : GestureResultCallback() {
+                      override fun onCompleted(g: GestureDescription?) { restore() }
+                      override fun onCancelled(g: GestureDescription?) { restore() }
+                  }, null)
+                  if (!ok) restore()
+              }
+
+              private fun stopAll() {
+                  playing = false; recording = false
+                  capture?.let { runCatching { wm.removeView(it) } }; capture = null
+              }
+
+              // ---------- playback ----------
+              private fun play() {
+                  stopAll()
+                  if (steps.isEmpty()) { toast("Nothing recorded yet"); return }
+                  val repeats = getSharedPreferences("macro", MODE_PRIVATE).getInt("repeats", 1).coerceAtLeast(1)
+                  playing = true
+                  toast("Playing…")
+                  playFrom(0, repeats)
+              }
+
+              private fun playFrom(i: Int, repeatsLeft: Int) {
+                  if (!playing) return
+                  if (i >= steps.size) {
+                      if (repeatsLeft > 1) playFrom(0, repeatsLeft - 1) else { playing = false; toast("Done") }
+                      return
+                  }
+                  val s = steps[i]
+                  handler.postDelayed({
+                      if (!playing) return@postDelayed
+                      if (s.text != null) { typeText(s.text); playFrom(i + 1, repeatsLeft) }
+                      else dispatchGesture(gesture(s), object : GestureResultCallback() {
+                          override fun onCompleted(g: GestureDescription?) { playFrom(i + 1, repeatsLeft) }
+                          override fun onCancelled(g: GestureDescription?) { playing = false; toast("Playback interrupted") }
+                      }, null)
+                  }, s.delay)
+              }
+
+              private fun gesture(s: Step): GestureDescription {
+                  val p = Path().apply { moveTo(s.x1, s.y1); if (s.x1 != s.x2 || s.y1 != s.y2) lineTo(s.x2, s.y2) }
+                  return GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, s.dur)).build()
+              }
+
+              // ---------- text ----------
+              private fun typeSavedText() {
+                  val t = getSharedPreferences("macro", MODE_PRIVATE).getString("text", "") ?: ""
+                  if (t.isEmpty()) { toast("Set the text in the Macro Mate app first"); return }
+                  if (recording) {
+                      val now = SystemClock.uptimeMillis()
+                      steps.add(Step(delay = if (steps.isEmpty()) 300 else (now - lastEnd).coerceAtLeast(0), text = t))
+                      lastEnd = now; save()
+                  }
+                  typeText(t)
+              }
+
+              private fun typeText(t: String) {
+                  val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                  if (node == null) { toast("Tap a text field first"); return }
+                  var existing = node.text?.toString() ?: ""
+                  if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText) existing = ""
+                  val args = Bundle().apply {
+                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, existing + t)
+                  }
+                  node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+              }
+
+              // ---------- storage ----------
+              private fun save() {
+                  val arr = JSONArray()
+                  steps.forEach {
+                      arr.put(JSONObject().put("d", it.delay).put("x1", it.x1.toDouble()).put("y1", it.y1.toDouble())
+                          .put("x2", it.x2.toDouble()).put("y2", it.y2.toDouble()).put("u", it.dur)
+                          .apply { it.text?.let { t -> put("t", t) } })
+                  }
+                  getSharedPreferences("macro", MODE_PRIVATE).edit().putString("steps", arr.toString()).apply()
+              }
+
+              private fun load(): MutableList<Step> {
+                  val raw = getSharedPreferences("macro", MODE_PRIVATE).getString("steps", null) ?: return mutableListOf()
+                  val arr = JSONArray(raw)
+                  return MutableList(arr.length()) {
+                      val o = arr.getJSONObject(it)
+                      Step(o.getLong("d"), o.getDouble("x1").toFloat(), o.getDouble("y1").toFloat(),
+                          o.getDouble("x2").toFloat(), o.getDouble("y2").toFloat(), o.getLong("u"),
+                          if (o.has("t")) o.getString("t") else null)
+                  }
+              }
+
+              private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/macromate
+          cat > app/src/main/java/com/example/macromate/MainActivity.kt <<'EOF'
+          package com.example.macromate
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private lateinit var textBox: EditText
+              private lateinit var repeatBox: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("macro", MODE_PRIVATE)
+
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
+                  fun add(v: android.view.View) = root.addView(v)
+
+                  add(TextView(this).apply {
+                      textSize = 15f
+                      text = "1. Enable \"Macro Mate\" in Accessibility settings.\n" +
+                          "2. A floating bar appears over every app:\n" +
+                          "   ●  record taps/swipes    ■  stop\n" +
+                          "   ▶  play back             Aa  type the text below\n" +
+                          "   ⠿  drag to move          ✕  hide bar\n" +
+                          "3. While recording, press Aa to add a typing step to the macro."
+                  })
+                  add(Button(this).apply {
+                      text = "Open Accessibility settings"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  add(Button(this).apply {
+                      text = "Show floating bar"
+                      setOnClickListener {
+                          val s = MacroService.instance
+                          if (s == null) Toast.makeText(this@MainActivity, "Enable the service first", Toast.LENGTH_SHORT).show()
+                          else s.showPanel()
+                      }
+                  })
+                  textBox = EditText(this).apply {
+                      hint = "Text for the Aa button"; setText(prefs.getString("text", ""))
+                  }
+                  repeatBox = EditText(this).apply {
+                      hint = "Repeat count"; inputType = InputType.TYPE_CLASS_NUMBER
+                      setText(prefs.getInt("repeats", 1).toString())
+                  }
+                  add(textBox); add(repeatBox)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  getSharedPreferences("macro", MODE_PRIVATE).edit()
+                      .putString("text", textBox.text.toString())
+                      .putInt("repeats", repeatBox.text.toString().toIntOrNull() ?: 1)
+                      .apply()
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Macro Mate build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
